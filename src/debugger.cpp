@@ -14,8 +14,10 @@
 #include <linenoise.h>
 #include <sstream>
 #include <stdexcept>
+#include <sys/ptrace.h>
 #include <unistd.h>
 
+#include "disasm.hpp"
 #include "expr.hpp"
 #include "maps.hpp"
 #include "registers.hpp"
@@ -23,11 +25,6 @@
 
 namespace scdbg {
     namespace {
-        target &checked_target(target *t) {
-            if (!t)
-                throw std::runtime_error("debugger requires a target");
-            return *t;
-        }
         std::string demangle(const std::string &name) {
             if (name.compare(0, 2, "_Z") != 0)
                 return name;
@@ -103,20 +100,65 @@ namespace scdbg {
         }
     };
 
-    debugger::debugger(std::string prog_name, std::unique_ptr<target> t, bool attached)
-        : m_prog_name{std::move(prog_name)}, m_target{std::move(t)},
-          m_pid{m_target ? m_target->pid() : -1}, m_breakpoints{checked_target(m_target.get())},
-          m_attached{attached}, m_commands{default_command_registry()} {
-        if (!m_target) {
-            throw std::runtime_error("debugger requires a target");
-        }
+    debugger::debugger(std::string prog_name, std::unique_ptr<target> t, bool attached,
+                       std::vector<std::string> program_args)
+        : m_prog_name{std::move(prog_name)}, m_program_args{std::move(program_args)},
+          m_target{std::move(t)}, m_pid{m_target ? m_target->pid() : -1},
+          m_breakpoints{m_target.get()}, m_attached{attached}, m_exited{!m_target},
+          m_commands{default_command_registry()} {
         register_debugger_commands(m_commands);
         if (!m_commands.all_bound()) {
             throw std::logic_error("command registry has unbound commands");
         }
 
-        m_elf = elf_image::open(m_prog_name);
+        if (!m_prog_name.empty()) {
+            m_elf = elf_image::open(m_prog_name);
 
+            try {
+                m_debug = std::make_shared<debug_info>(m_prog_name);
+                if (!m_debug->available())
+                    std::cout << "No DWARF debug information; running in address-only mode.\n";
+            } catch (const std::exception &e) {
+                std::cerr << "warning: failed to parse DWARF debug information: " << e.what()
+                          << "\n         Source-level features are disabled.\n";
+            }
+        }
+    }
+
+    bool debugger::load_file(const std::string &path) {
+        if (path.empty()) {
+            std::cerr << "usage: file <program>\n";
+            return false;
+        }
+        elf_image new_elf;
+        try {
+            new_elf = elf_image::open(path);
+        } catch (const std::exception &e) {
+            std::cerr << "error: cannot load '" << path << "': " << e.what() << "\n";
+            return false;
+        }
+
+        terminate_inferior();
+        m_target.reset();
+        m_pid = -1;
+        if (m_pid_hook)
+            m_pid_hook(-1, false);
+        m_attached = false;
+        m_detached = false;
+        m_exited = true;
+        m_started = false;
+        m_load_address = 0;
+        m_modules = address_space{};
+        m_breakpoints.set_target(nullptr);
+        clear_breakpoints();
+        m_config.has_prev_regs = false;
+
+        m_prog_name = path;
+        m_program_args.clear();
+        m_elf = std::move(new_elf);
+        m_debug.reset();
+
+        std::cout << "Reading symbols from " << m_prog_name << "...\n";
         try {
             m_debug = std::make_shared<debug_info>(m_prog_name);
             if (!m_debug->available())
@@ -125,6 +167,81 @@ namespace scdbg {
             std::cerr << "warning: failed to parse DWARF debug information: " << e.what()
                       << "\n         Source-level features are disabled.\n";
         }
+        return true;
+    }
+
+    bool debugger::run_program(const std::vector<std::string> &args) {
+        if (m_prog_name.empty()) {
+            std::cerr << "error: no executable file specified. Use 'file <program>' first.\n";
+            return false;
+        }
+        if (!args.empty()) {
+            m_program_args = args;
+        }
+
+        if (!is_exited()) {
+            terminate_inferior();
+        }
+
+        m_breakpoints.detach_locations_for_restart();
+        m_loader_breakpoint = 0;
+        m_target.reset();
+        m_pid = -1;
+        m_attached = false;
+        m_detached = false;
+        m_exited = false;
+        m_started = false;
+        m_load_address = 0;
+        m_modules = address_space{};
+        invalidate_frames();
+        m_config.has_prev_regs = false;
+
+        std::vector<std::string> target_args;
+        target_args.push_back(m_prog_name);
+        for (const auto &a : m_program_args)
+            target_args.push_back(a);
+
+        std::vector<char *> target_argv;
+        target_argv.reserve(target_args.size() + 1);
+        for (auto &a : target_args)
+            target_argv.push_back(const_cast<char *>(a.c_str()));
+        target_argv.push_back(nullptr);
+
+        const pid_t pid = fork();
+        if (pid == 0) {
+            if (ptrace(PTRACE_TRACEME, 0, nullptr, nullptr) == -1) {
+                std::perror("ptrace");
+                _exit(127);
+            }
+            execvp(m_prog_name.c_str(), target_argv.data());
+            std::perror(("cannot execute " + m_prog_name).c_str());
+            _exit(127);
+        }
+        if (pid < 0) {
+            std::perror("fork");
+            m_exited = true;
+            return false;
+        }
+
+        m_target = std::unique_ptr<target>(new ptrace_target(pid));
+        m_pid = pid;
+        if (m_pid_hook)
+            m_pid_hook(pid, false);
+
+        std::cout << "Starting program: " << m_prog_name;
+        for (const auto &a : m_program_args)
+            std::cout << ' ' << a;
+        std::cout << "\nStarted debugging process " << pid << "\n";
+
+        m_breakpoints.set_target(m_target.get());
+        start();
+        if (!is_exited()) {
+            resolve_pending_breakpoints();
+            ensure_loader_breakpoint();
+            continue_execution();
+            on_stop();
+        }
+        return true;
     }
 
     debugger::~debugger() {
@@ -173,6 +290,8 @@ namespace scdbg {
             return "scdbg> ";
         if (m_detached)
             return "(scdbg) [detached] ";
+        if (!m_target && !m_started)
+            return "(scdbg) [idle] ";
         if (m_exited)
             return "(scdbg) [exited] ";
         return "(scdbg) [stopped] ";
@@ -180,9 +299,11 @@ namespace scdbg {
 
     std::vector<std::string> debugger::complete_line(const std::string &line) const {
         std::vector<std::string> syms;
-        for (const auto &sym : m_elf.symbols()) {
-            if (!sym.name.empty())
-                syms.push_back(sym.name);
+        if (m_elf.valid()) {
+            for (const auto &sym : m_elf.symbols()) {
+                if (!sym.name.empty())
+                    syms.push_back(sym.name);
+            }
         }
         return m_commands.complete(line, syms);
     }
@@ -343,6 +464,7 @@ namespace scdbg {
         g_completion_debugger = this;
         linenoiseSetCompletionCallback(completion_callback);
 
+        std::string last_command;
         std::cout << "Type 'help' for commands, Ctrl-D to quit.\n";
         while (!m_quit) {
             errno = 0;
@@ -357,10 +479,30 @@ namespace scdbg {
 
             std::string text{line};
             linenoiseFree(line);
-            if (!trim(text).empty()) {
-                linenoiseHistoryAdd(text.c_str());
+            const std::string trimmed = trim(text);
+            if (trimmed.empty()) {
+                if (!m_defining_commands && !last_command.empty()) {
+                    execute_command(last_command);
+                }
+                continue;
             }
+
+            linenoiseHistoryAdd(text.c_str());
+            const bool was_defining = m_defining_commands != 0;
             execute_command(text);
+            if (!was_defining && !m_defining_commands) {
+                const auto tokens = split_ws(trimmed);
+                const std::string resolved =
+                    tokens.empty() ? "" : m_commands.resolve_name(tokens[0]);
+                if (resolved == "run" || resolved == "file" || resolved == "delete" ||
+                    resolved == "detach" || resolved == "quit" || resolved == "commands") {
+                    last_command.clear();
+                } else {
+                    last_command = trimmed;
+                }
+            } else {
+                last_command.clear();
+            }
         }
 
         linenoiseSetCompletionCallback(nullptr);
@@ -476,8 +618,8 @@ namespace scdbg {
     }
 
     bool debugger::set_breakpoint_at_address(std::uintptr_t addr, bool silent) {
-        if (is_exited())
-            throw std::runtime_error("the program is not being run");
+        if (is_exited() && !has_file())
+            throw std::runtime_error("no executable file specified");
         const auto before = m_breakpoints.all().size();
         int id;
         try {
@@ -492,6 +634,25 @@ namespace scdbg {
             else
                 std::cout << "Set breakpoint at address ";
             std::cout << addr_string(addr) << " (breakpoint " << id << ")\n";
+        }
+        return true;
+    }
+
+    bool debugger::set_breakpoint_at_rva(std::uint64_t offset) {
+        if (!is_exited()) {
+            return set_breakpoint_at_address(m_load_address + offset);
+        }
+        if (!has_file()) {
+            std::cerr << "error: no executable file specified\n";
+            return false;
+        }
+        const std::string name = "brva:" + addr_string(offset);
+        const auto before = m_breakpoints.all().size();
+        const int id = m_breakpoints.create({}, name);
+        if (before == m_breakpoints.all().size()) {
+            std::cout << "Breakpoint already set (breakpoint " << id << ")\n";
+        } else {
+            std::cout << "Breakpoint " << id << " <pending> " << name << "\n";
         }
         return true;
     }
@@ -556,6 +717,20 @@ namespace scdbg {
     }
 
     bool debugger::set_breakpoint_at_function(const std::string &name) {
+        if (is_exited()) {
+            if (!has_file()) {
+                std::cerr << "error: no executable file specified\n";
+                return false;
+            }
+            const auto before = m_breakpoints.all().size();
+            const int id = m_breakpoints.create({}, name);
+            if (before == m_breakpoints.all().size()) {
+                std::cout << "Breakpoint already set (breakpoint " << id << ")\n";
+            } else {
+                std::cout << "Breakpoint " << id << " <pending> " << name << "\n";
+            }
+            return true;
+        }
         refresh_modules();
         const auto addresses = function_addresses(name);
         const auto before = m_breakpoints.all().size();
@@ -595,7 +770,28 @@ namespace scdbg {
             const auto &bp = entry.second;
             if (bp.internal || bp.name.empty())
                 continue;
-            auto addresses = function_addresses(bp.name);
+            std::vector<std::uintptr_t> addresses;
+            if (bp.name.rfind("brva:", 0) == 0) {
+                std::uint64_t offset = 0;
+                if (parse_u64(bp.name.substr(5), offset))
+                    addresses.push_back(m_load_address + offset);
+            } else if (bp.name.find(':') != std::string::npos) {
+                const auto colon = bp.name.rfind(':');
+                const std::string file = bp.name.substr(0, colon);
+                int line = 0;
+                if (colon > 0 && parse_int(bp.name.substr(colon + 1), line) && line > 0) {
+                    for (const auto &mod : m_modules.modules()) {
+                        if (!mod->debug || !mod->debug->available())
+                            continue;
+                        const auto found =
+                            mod->debug->source_addresses(file, static_cast<unsigned>(line));
+                        if (!found.empty())
+                            addresses.push_back(mod->relocate(found.front()));
+                    }
+                }
+            } else {
+                addresses = function_addresses(bp.name);
+            }
             if (addresses == bp.locations)
                 continue;
             const bool pending = bp.locations.empty();
@@ -607,6 +803,26 @@ namespace scdbg {
     }
 
     bool debugger::set_breakpoint_at_source_line(const std::string &file, unsigned line) {
+        if (is_exited()) {
+            if (!has_file()) {
+                std::cerr << "error: no executable file specified\n";
+                return false;
+            }
+            if (m_debug && m_debug->available() && m_debug->source_addresses(file, line).empty()) {
+                std::cerr << "error: no statement at " << file << ":" << line
+                          << " (source debug information required)\n";
+                return false;
+            }
+            const std::string name = file + ":" + std::to_string(line);
+            const auto before = m_breakpoints.all().size();
+            const int id = m_breakpoints.create({}, name);
+            if (before == m_breakpoints.all().size()) {
+                std::cout << "Breakpoint already set (breakpoint " << id << ")\n";
+            } else {
+                std::cout << "Breakpoint " << id << " <pending> " << name << "\n";
+            }
+            return true;
+        }
         refresh_modules();
 
         auto try_module = [&](const module &mod) -> bool {
@@ -1124,45 +1340,101 @@ namespace scdbg {
         m_breakpoints.erase(temporary);
     }
 
+    void debugger::step_over_instruction() {
+        if (is_exited()) {
+            std::cerr << "The program is not being run.\n";
+            return;
+        }
+
+        const auto pc = get_pc();
+        std::uint8_t buf[16]{};
+        bool is_call = false;
+        std::size_t insn_size = 0;
+
+        if (read_bytes(pc, buf, sizeof(buf))) {
+            const auto insns = disassemble(pc, buf, sizeof(buf), 1);
+            if (!insns.empty() && insns.front().size > 0) {
+                const auto &text = insns.front().text;
+                if (text.rfind("call", 0) == 0 &&
+                    (text.size() == 4 || text[4] == ' ' || text[4] == '\t' || text[4] == 'q')) {
+                    is_call = true;
+                    insn_size = insns.front().size;
+                }
+            } else if (buf[0] == 0xe8) {
+                // Fallback when Capstone is disabled: near relative call (rel32).
+                is_call = true;
+                insn_size = 5;
+            }
+        }
+
+        if (!is_call || insn_size == 0) {
+            single_step_instruction_with_breakpoint_check();
+            return;
+        }
+
+        const std::uintptr_t next_pc = pc + insn_size;
+        const auto initial_rsp = get_register_value(*m_target, reg::rsp);
+        const int temporary = m_breakpoints.create({next_pc}, "", true);
+        try {
+            do {
+                continue_execution();
+                if (is_exited() || m_interrupted_step || m_user_breakpoint_stop ||
+                    m_last_stop.type != stop_event::kind::trap ||
+                    std::find(m_stop_breakpoints.begin(), m_stop_breakpoints.end(), temporary) ==
+                        m_stop_breakpoints.end() ||
+                    get_pc() != next_pc || get_register_value(*m_target, reg::rsp) >= initial_rsp)
+                    break;
+            } while (true);
+        } catch (...) {
+            m_breakpoints.erase(temporary);
+            throw;
+        }
+        m_breakpoints.erase(temporary);
+    }
+
     void debugger::step_in() {
         if (is_exited()) {
             std::cerr << "The program is not being run.\n";
             return;
         }
 
+        source_line start;
         try {
-            const auto start = get_line_entry_from_pc(get_pc());
-            constexpr int kStepLimit = 1000000;
-
-            for (int steps = 0; steps < kStepLimit && !is_exited(); ++steps) {
-                single_step_instruction_with_breakpoint_check();
-                if (is_exited() || m_last_stop.type == stop_event::kind::signal ||
-                    (m_last_stop.type == stop_event::kind::watchpoint && !m_auto_resume) ||
-                    (m_last_stop.type == stop_event::kind::trap && !m_auto_resume))
-                    return;
-                try {
-                    const auto entry = get_line_entry_from_pc(get_pc());
-                    if (entry.line != start.line || entry.file != start.file) {
-                        if (!entry.file.empty())
-                            print_source(entry.file, entry.line);
-                        else
-                            std::cout << "stopped at 0x" << std::hex << get_pc() << std::dec
-                                      << "\n";
-                        return;
-                    }
-                } catch (const std::out_of_range &) {
-                    // A call may pass through a PLT or prologue without a line row.
-                } catch (const std::runtime_error &) {
-                    // Continue instruction stepping until source is available again.
-                }
-            }
-
+            start = get_line_entry_from_pc(get_pc());
+        } catch (const std::exception &) {
+            // No source line info at current PC: fall back to instruction-level step.
+            single_step_instruction_with_breakpoint_check();
             if (!is_exited()) {
-                std::cout << "step limit reached at 0x" << std::hex << get_pc() << std::dec << "\n";
+                std::cout << "stopped at 0x" << std::hex << get_pc() << std::dec << "\n";
             }
-        } catch (const std::exception &e) {
-            std::cout << "  (cannot step: " << e.what() << ")\n"
-                      << "  pc = 0x" << std::hex << get_pc() << std::dec << "\n";
+            return;
+        }
+
+        constexpr int kStepLimit = 1000000;
+        for (int steps = 0; steps < kStepLimit && !is_exited(); ++steps) {
+            single_step_instruction_with_breakpoint_check();
+            if (is_exited() || m_last_stop.type == stop_event::kind::signal ||
+                (m_last_stop.type == stop_event::kind::watchpoint && !m_auto_resume) ||
+                (m_last_stop.type == stop_event::kind::trap && !m_auto_resume))
+                return;
+            try {
+                const auto entry = get_line_entry_from_pc(get_pc());
+                if (entry.line != start.line || entry.file != start.file) {
+                    if (!entry.file.empty())
+                        print_source(entry.file, entry.line);
+                    else
+                        std::cout << "stopped at 0x" << std::hex << get_pc() << std::dec << "\n";
+                    return;
+                }
+            } catch (const std::out_of_range &) {
+                // A call may pass through a PLT or prologue without a line row.
+            } catch (const std::runtime_error &) {
+                // Continue instruction stepping until source is available again.
+            }
+        }
+
+        if (!is_exited()) {
+            std::cout << "step limit reached at 0x" << std::hex << get_pc() << std::dec << "\n";
         }
     }
 
@@ -1209,9 +1481,12 @@ namespace scdbg {
                 throw std::runtime_error("no source step location or known return address");
 
             temporary = m_breakpoints.create(std::move(addresses), "", true);
-        } catch (const std::exception &e) {
-            std::cout << "  (cannot step over: " << e.what()
-                      << ". The PC may be in code without line info; use 'stepi' or 'c'.)\n";
+        } catch (const std::exception &) {
+            // No source line info at current PC: fall back to instruction-level step-over.
+            step_over_instruction();
+            if (!is_exited()) {
+                std::cout << "stopped at 0x" << std::hex << get_pc() << std::dec << "\n";
+            }
             return;
         }
 

@@ -6,27 +6,22 @@
 
 [快速开始](#快速开始) · [使用示例](#使用示例) · [个性化配置](#个性化配置) · [命令速查](#命令速查) · [常见问题](#常见问题与使用限制) · [变更记录](CHANGELOG.md)
 
----
-
-## 主要特性
-
-- **源码级调试**：原生支持 DWARF2–5 与独立调试符号文件，支持 `-O2`、`-fomit-frame-pointer`、信号帧与内联帧的调用栈回溯；无调试信息时自动回退到 ELF 符号表。
-- **表达式与类型检查**：`p` / `ptype` / `set` 支持寄存器（`$rax` 等）、局部/全局/内联变量、结构体与联合（含位域、匿名成员）、多维数组、指针运算与基础类型转换。
-- **灵活的断点与监视点**：支持函数名、地址、`file:line`、PIE 偏移（`brva`）与延迟解析符号（如 `break printf`），支持条件断点、忽略次数、命中自动执行命令块，以及硬件读写监视点（`watch` / `awatch`）。
-- **pwndbg 风格交互面板**：
-  - 语义内存配色（代码红 / 栈粉 / 堆绿 / 可写黄 / 只读蓝），交互终端默认开启；
-  - `context`（`ctx`）自动面板：寄存器望远镜与跨停点变化高亮（`*REG`）、`EFLAGS` 标志位解码、反汇编语法高亮与条件跳转预测（`✔ JUMP TAKEN` / `✘ NOT TAKEN`）；
-  - 支持 `Tab` 补全（命令、子命令、ELF 符号）、命令历史持久化（`~/.scdbg_history`）与启动脚本（`~/.scdbginit`）。
-- **二进制 / pwn 与 glibc 堆工具**：内置 `vmmap`、`stack`、`tele`、`search`、`nearpc`、`got`、`plt`、`checksec`、`pie`、`libc`、`canary`、`errno`，以及兼容 glibc 2.30–2.43+（含 safe-linking）的 `heap`、`tcache`、`bins`、`vis`。
-- **脚本化与批处理**：支持 `--batch` + `-ex`、标准输入管道与 `source <file>`，方便在脚本或 CI 中自动化运行。
-
----
-
 ## 快速开始
 
-### 1. 安装依赖
+支持 **Linux x86-64** 或 **WSL2（x86-64）**。推荐将 `scdbg` 安装到 `~/.local/bin`，以便在任意目录直接执行 `scdbg`。
 
-支持 **Linux x86-64** 或 **WSL2（x86-64）**。以 Ubuntu / Debian 为例：
+### 方式一：下载预编译二进制（推荐）
+
+从 [GitHub Releases](https://github.com/sadsnowcat/scdbg/releases) 下载对应版本的压缩包（内含静态链接 Capstone 的 `scdbg`，需系统具备 `libdw` / `libelf`，如 Ubuntu 24.04+ 可先执行 `sudo apt-get install -y libdw1t64 libelf1t64`）：
+
+```bash
+tar -xzf scdbg-v0.1.0-linux-x86_64.tar.gz
+install -Dm755 scdbg-v0.1.0-linux-x86_64/scdbg ~/.local/bin/scdbg
+```
+
+### 方式二：从源码编译安装
+
+以 Ubuntu / Debian 为例，先安装编译依赖：
 
 ```bash
 sudo apt-get update
@@ -37,43 +32,48 @@ sudo apt-get install -y build-essential cmake pkg-config libdw-dev libelf-dev li
 > - 未安装 `libcapstone-dev` 时，CMake 默认会自动下载固定版本 Capstone `5.0.3`；
 > - 如需完全离线构建且不依赖 Capstone，可在配置时加上 `-DSCDBG_WITH_CAPSTONE=OFF`（反汇编会自动降级为原始字节显示）。
 
-### 2. 编译构建
+编译并安装到 `~/.local/bin`：
 
 ```bash
 git clone https://github.com/sadsnowcat/scdbg.git
 cd scdbg
-cmake -B build
+cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j"$(nproc)"
+install -Dm755 build/scdbg ~/.local/bin/scdbg
 ```
 
-构建完成后，可执行文件位于 `./build/scdbg`（同时会编译示例程序 `./build/hello` 和 `./build/stacktest`）。
+> 若终端提示找不到 `scdbg`，请确认 `~/.local/bin` 已加入 `PATH`（可在 `~/.bashrc` 或 `~/.zshrc` 中添加 `export PATH="$HOME/.local/bin:$PATH"` 后重新加载）。
 
-可选：查看版本或命令行帮助：
+验证安装：
 
 ```bash
-./build/scdbg --version
-./build/scdbg --help
+scdbg --version
+scdbg --help
 ```
 
-### 3. 启动方式
+### 启动方式
 
 ```bash
-# 启动并调试目标程序
-./build/scdbg ./build/stacktest
+# 直接进入交互式提示符（类似 gdb，再用 file / run 加载并运行）
+scdbg
+
+# 直接指定目标程序启动
+scdbg ./build/stacktest
 
 # 向目标程序传递参数（--args 或 -- 之后全部透传给目标）
-./build/scdbg --args ./build/hello arg1 arg2
-./build/scdbg -- ./build/hello --flag value
+scdbg --args ./build/hello arg1 arg2
+scdbg -- ./build/hello --flag value
 
 # 附加到正在运行的进程
-./build/scdbg --attach <pid>
-./build/scdbg -p <pid>
+scdbg --attach <pid>
+scdbg -p <pid>
 
 # 非交互批处理模式
-./build/scdbg --batch -ex 'break main' -ex c -ex bt --args ./build/hello
+scdbg --batch -ex 'file ./build/hello' -ex 'break main' -ex run -ex bt
+scdbg --batch -ex 'break main' -ex c -ex bt --args ./build/hello
 ```
 
-> **注意**：`scdbg` 在启动时会直接拉起目标程序并停在入口前，没有单独的 `run` 命令；下好断点后输入 `c`（`continue`）即可开始运行。
+> **提示**：无参启动后可用 `file <program>` 加载目标、设好断点再用 `run`（`r`）启动；命令行直接带程序启动时则已拉起并停在入口前，下断点后用 `c` 继续或随时用 `r` 重新运行。
 
 ---
 
@@ -172,6 +172,7 @@ set prompt status
 | `set logging file <path>` | 文件路径（默认 `scdbg.log`） | 设置日志输出路径 |
 
 其他交互特性：
+- **空回车重复**：在交互提示符下直接按 `Enter` 会重复上一条命令（如连续 `n` / `s` / `ni` / `si`；`run` / `file` / `delete` / `detach` / `quit` 等不会自动重复）。
 - **Tab 补全**：支持补全命令名、子命令与目标程序中的 ELF 符号。
 - **历史记录**：交互命令自动保存到 `~/.scdbg_history`。
 - **快捷键**：目标运行中按 `Ctrl-C` 可中断并回到 `scdbg>` 提示符；在提示符下按 `Ctrl-D` 退出调试器。
@@ -186,9 +187,11 @@ set prompt status
 
 | 命令 | 别名 | 说明 |
 | --- | --- | --- |
+| `file <program>` | — | 加载目标可执行文件与符号（可在 `run` 前先下断点） |
+| `run [args...]` | `r` | 启动或重新运行已加载的目标程序 |
 | `continue` | `c` | 继续运行直到命中断点、收到信号或进程退出 |
-| `step` / `stepi` | `s` / `si` | 源码级 / 指令级单步进入 |
-| `next` / `nexti [n]` | `n` / `ni` | 源码级 / 指令级步过（`ni` 支持指定步数） |
+| `step [n]` / `stepi [n]` | `s` / `si` | 单步进入（有源码按行，无调试信息自动回退指令级） |
+| `next [n]` / `nexti [n]` | `n` / `ni` | 单步步过调用（有源码按行，无调试信息自动回退指令级步过 `call`） |
 | `finish` | `fin` | 运行到当前函数返回 |
 | `signal [signo]` | — | 向目标投递指定信号（或当前挂起信号）并继续运行 |
 | `detach` | — | 从目标进程分离，目标继续独立运行 |

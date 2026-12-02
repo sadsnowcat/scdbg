@@ -205,6 +205,20 @@ namespace scdbg {
 
     command_registry default_command_registry() {
         command_registry reg;
+        reg.add({"file",
+                 {},
+                 "file <program>",
+                 "Load an executable file for debugging",
+                 {},
+                 true,
+                 false});
+        reg.add({"run",
+                 {"r"},
+                 "run [args...]",
+                 "Start or restart the loaded program",
+                 {},
+                 true,
+                 false});
         reg.add({"continue",
                  {"c"},
                  "continue",
@@ -217,14 +231,14 @@ namespace scdbg {
                  "break <addr|*addr|func|file:line>",
                  "Set a software breakpoint",
                  {},
-                 false,
+                 true,
                  true});
         reg.add({"brva",
                  {"breakrva"},
                  "brva <offset>",
                  "Set a breakpoint at PIE base + offset",
                  {},
-                 false,
+                 true,
                  false});
         reg.add({"info",
                  {},
@@ -245,37 +259,37 @@ namespace scdbg {
                  "delete <id>",
                  "Remove a breakpoint or watchpoint",
                  {},
-                 false,
+                 true,
                  false});
         reg.add({"disable",
                  {},
                  "disable <id>",
                  "Disable a breakpoint or watchpoint",
                  {},
-                 false,
+                 true,
                  false});
         reg.add(
-            {"enable", {}, "enable <id>", "Enable a breakpoint or watchpoint", {}, false, false});
+            {"enable", {}, "enable <id>", "Enable a breakpoint or watchpoint", {}, true, false});
         reg.add({"ignore",
                  {},
                  "ignore <id> <count>",
                  "Ignore the next N hits of a breakpoint",
                  {},
-                 false,
+                 true,
                  false});
         reg.add({"condition",
                  {},
                  "condition <id> [expr]",
                  "Set or clear a breakpoint condition expression",
                  {},
-                 false,
+                 true,
                  false});
         reg.add({"commands",
                  {},
                  "commands <id> [cmd; ...]",
                  "Attach actions to a breakpoint (silent / printf / continue)",
                  {},
-                 false,
+                 true,
                  false});
         reg.add({"watch",
                  {},
@@ -291,11 +305,34 @@ namespace scdbg {
                  {},
                  false,
                  false});
-        reg.add({"step", {"s"}, "step", "Source-level step in", {}, false, false});
-        reg.add(
-            {"stepi", {"si"}, "stepi", "Single-step one machine instruction", {}, false, false});
-        reg.add({"next", {"n"}, "next", "Source-level step over calls", {}, false, false});
-        reg.add({"nexti", {"ni"}, "nexti", "Instruction-level step over call", {}, false, false});
+        reg.add({"step",
+                 {"s"},
+                 "step [count]",
+                 "Step in (source line, or instruction when no debug info)",
+                 {},
+                 false,
+                 false});
+        reg.add({"stepi",
+                 {"si"},
+                 "stepi [count]",
+                 "Single-step one or more machine instructions",
+                 {},
+                 false,
+                 false});
+        reg.add({"next",
+                 {"n"},
+                 "next [count]",
+                 "Step over calls (source line, or instruction when no debug info)",
+                 {},
+                 false,
+                 false});
+        reg.add({"nexti",
+                 {"ni"},
+                 "nexti [count]",
+                 "Instruction-level step over calls",
+                 {},
+                 false,
+                 false});
         reg.add(
             {"finish", {"fin"}, "finish", "Step out of the current function", {}, false, false});
         reg.add({"register",

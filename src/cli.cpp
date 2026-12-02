@@ -23,7 +23,7 @@ namespace scdbg {
     } // namespace
 
     std::string usage_text() {
-        return "Usage: scdbg [OPTIONS] PROGRAM [ARGS...]\n"
+        return "Usage: scdbg [OPTIONS] [PROGRAM [ARGS...]]\n"
                "       scdbg [OPTIONS] --args PROGRAM [ARGS...]\n"
                "       scdbg [OPTIONS] -- PROGRAM [ARGS...]\n"
                "       scdbg [OPTIONS] --attach PID\n"
@@ -38,7 +38,9 @@ namespace scdbg {
                "  -V, --version           Show version.\n"
                "\n"
                "Examples:\n"
+               "  scdbg\n"
                "  scdbg ./build/hello\n"
+               "  scdbg --batch -ex 'file ./build/hello' -ex 'break main' -ex run\n"
                "  scdbg --batch -ex 'break main' -ex c -ex 'bt' --args ./build/hello\n"
                "  printf 'break main\\nc\\n' | scdbg --batch ./build/hello\n"
                "  scdbg --batch -ex 'register read rip' -ex detach --attach 1234\n";
@@ -144,11 +146,6 @@ namespace scdbg {
 
             // 程序名之后的所有参数都交给被调试程序。
             out.program_args.push_back(arg);
-        }
-
-        if (!have_program && out.attach_pid <= 0 && !out.help && !out.version) {
-            out.ok = false;
-            out.error = "no program specified (use --attach PID to attach)";
         }
 
         return out;

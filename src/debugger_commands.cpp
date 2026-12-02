@@ -67,6 +67,21 @@ namespace scdbg {
 
     struct debugger_commands {
         // Execution control
+        static bool cmd_file(const command_context &ctx) {
+            if (ctx.args.size() != 2) {
+                std::cerr << "usage: file <program>\n";
+                return false;
+            }
+            return ctx.dbg.load_file(ctx.args[1]);
+        }
+
+        static bool cmd_run(const command_context &ctx) {
+            std::vector<std::string> run_args;
+            for (std::size_t i = 1; i < ctx.args.size(); ++i)
+                run_args.push_back(ctx.args[i]);
+            return ctx.dbg.run_program(run_args);
+        }
+
         static bool cmd_continue(const command_context &ctx) {
             ctx.dbg.continue_execution();
             ctx.dbg.on_stop();
@@ -74,13 +89,35 @@ namespace scdbg {
         }
 
         static bool cmd_step(const command_context &ctx) {
-            ctx.dbg.step_in();
+            int count = 1;
+            if (ctx.args.size() > 1 && (!parse_int(ctx.args[1], count) || count <= 0)) {
+                std::cerr << "error: invalid count: " << ctx.args[1] << "\n";
+                return false;
+            }
+            for (int i = 0; i < count && !ctx.dbg.is_exited(); ++i) {
+                ctx.dbg.step_in();
+                if (ctx.dbg.m_last_stop.type == stop_event::kind::signal ||
+                    ctx.dbg.m_last_stop.type == stop_event::kind::watchpoint) {
+                    break;
+                }
+            }
             ctx.dbg.on_stop();
             return true;
         }
 
         static bool cmd_stepi(const command_context &ctx) {
-            ctx.dbg.single_step_instruction_with_breakpoint_check();
+            int count = 1;
+            if (ctx.args.size() > 1 && (!parse_int(ctx.args[1], count) || count <= 0)) {
+                std::cerr << "error: invalid count: " << ctx.args[1] << "\n";
+                return false;
+            }
+            for (int i = 0; i < count && !ctx.dbg.is_exited(); ++i) {
+                ctx.dbg.single_step_instruction_with_breakpoint_check();
+                if (ctx.dbg.m_last_stop.type == stop_event::kind::signal ||
+                    ctx.dbg.m_last_stop.type == stop_event::kind::watchpoint) {
+                    break;
+                }
+            }
             if (!ctx.dbg.is_exited()) {
                 std::cout << "stopped at 0x" << std::hex << ctx.dbg.get_pc() << std::dec << "\n";
                 try {
@@ -97,7 +134,18 @@ namespace scdbg {
         }
 
         static bool cmd_next(const command_context &ctx) {
-            ctx.dbg.step_over();
+            int count = 1;
+            if (ctx.args.size() > 1 && (!parse_int(ctx.args[1], count) || count <= 0)) {
+                std::cerr << "error: invalid count: " << ctx.args[1] << "\n";
+                return false;
+            }
+            for (int i = 0; i < count && !ctx.dbg.is_exited(); ++i) {
+                ctx.dbg.step_over();
+                if (ctx.dbg.m_last_stop.type == stop_event::kind::signal ||
+                    ctx.dbg.m_last_stop.type == stop_event::kind::watchpoint) {
+                    break;
+                }
+            }
             ctx.dbg.on_stop();
             return true;
         }
@@ -109,7 +157,7 @@ namespace scdbg {
                 return false;
             }
             for (int i = 0; i < count && !ctx.dbg.is_exited(); ++i) {
-                ctx.dbg.single_step_instruction_with_breakpoint_check();
+                ctx.dbg.step_over_instruction();
                 if (ctx.dbg.m_last_stop.type == stop_event::kind::signal ||
                     ctx.dbg.m_last_stop.type == stop_event::kind::watchpoint) {
                     break;
@@ -236,7 +284,7 @@ namespace scdbg {
                 std::cerr << "error: invalid offset: " << value << "\n";
                 return false;
             }
-            return ctx.dbg.set_breakpoint_at_address(ctx.dbg.m_load_address + offset);
+            return ctx.dbg.set_breakpoint_at_rva(offset);
         }
 
         static bool cmd_watch(const command_context &ctx) {
@@ -593,11 +641,19 @@ namespace scdbg {
         }
 
         static bool cmd_plt(const command_context &ctx) {
+            if (!ctx.dbg.has_file()) {
+                std::cerr << "error: no executable file specified\n";
+                return false;
+            }
             print_plt(ctx.dbg);
             return true;
         }
 
         static bool cmd_checksec(const command_context &ctx) {
+            if (!ctx.dbg.has_file()) {
+                std::cerr << "error: no executable file specified\n";
+                return false;
+            }
             print_checksec(ctx.dbg);
             return true;
         }
@@ -738,6 +794,8 @@ namespace scdbg {
             }
         };
 
+        bind_cmd("file", debugger_commands::cmd_file);
+        bind_cmd("run", debugger_commands::cmd_run);
         bind_cmd("continue", debugger_commands::cmd_continue);
         bind_cmd("break", debugger_commands::cmd_break);
         bind_cmd("brva", debugger_commands::cmd_brva);

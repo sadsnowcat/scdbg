@@ -494,9 +494,53 @@ def main():
         require("scdbg" in output, "missing version string", output)
 
     def test_no_program():
-        code, output = harness.run_raw([])
-        require(code == 2, "expected exit code 2", output)
-        require("no program specified" in output, "missing error message", output)
+        code, output = harness.run_raw(["--batch", "-ex", "run"])
+        require(code == 1, "expected exit code 1 when running without file", output)
+        require("no executable file specified" in output, "missing error message", output)
+
+        code, output = harness.run_raw(
+            [
+                "--batch",
+                "-ex",
+                f"file {hello}",
+                "-ex",
+                "break main",
+                "-ex",
+                "run",
+                "-ex",
+                "n",
+                "-ex",
+                "c",
+            ]
+        )
+        require(code == 0, "file + break + run + n + c failed", output)
+        require("Reading symbols from" in output, "missing file load message", output)
+        require("Hit breakpoint" in output, "breakpoint was not hit after run", output)
+        require("exited with code 0" in output, "target did not exit cleanly", output)
+
+        # Re-run after exit with arguments on a no-debug-info binary + verify n/s/ni work
+        code, output = harness.run_raw(
+            [
+                "--batch",
+                "-ex",
+                f"file {hello_nodebug}",
+                "-ex",
+                "break main",
+                "-ex",
+                "r",
+                "-ex",
+                "n",
+                "-ex",
+                "s",
+                "-ex",
+                "ni",
+                "-ex",
+                "c",
+            ]
+        )
+        require(code == 0, "no-debug file + r + n/s/ni failed", output)
+        require("cannot step" not in output, "n/s should fall back to instruction stepping", output)
+        require("exited with code 0" in output, "no-debug target did not exit cleanly", output)
 
     def test_basic_break():
         code, output = harness.run(hello, ["break main", "c"])

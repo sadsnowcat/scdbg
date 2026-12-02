@@ -57,7 +57,14 @@ namespace {
     }
 
     int run_session(debugger &dbg, const cli_options &opts) {
-        dbg.start();
+        dbg.set_pid_hook([](pid_t pid, bool stop_on_sigint) {
+            g_target_pid = pid;
+            g_stop_on_sigint = stop_on_sigint ? 1 : 0;
+        });
+
+        if (!dbg.is_exited()) {
+            dbg.start();
+        }
 
         bool ok = true;
         for (const auto &command : opts.commands) {
@@ -132,6 +139,16 @@ int main(int argc, char *argv[]) {
         }
     }
 
+    if (opts.program.empty()) {
+        try {
+            debugger dbg;
+            return run_session(dbg, opts);
+        } catch (const std::exception &e) {
+            std::cerr << "fatal: " << e.what() << '\n';
+            return 1;
+        }
+    }
+
     std::vector<std::string> target_args;
     target_args.push_back(opts.program);
     for (const auto &arg : opts.program_args) {
@@ -164,7 +181,8 @@ int main(int argc, char *argv[]) {
     std::cout << "Started debugging process " << pid << '\n';
 
     try {
-        debugger dbg{opts.program, std::unique_ptr<target>(new ptrace_target(pid))};
+        debugger dbg{opts.program, std::unique_ptr<target>(new ptrace_target(pid)), false,
+                     opts.program_args};
         return run_session(dbg, opts);
     } catch (const std::exception &e) {
         std::cerr << "fatal: " << e.what() << '\n';

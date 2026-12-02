@@ -47,7 +47,9 @@ namespace scdbg {
 
     class breakpoint_manager {
     public:
-        explicit breakpoint_manager(target &t) : m_target{t} {}
+        explicit breakpoint_manager(target *t = nullptr) : m_target{t} {}
+        void set_target(target *t);
+        void detach_locations_for_restart();
         int create(std::vector<std::uintptr_t> addresses, const std::string &name = "",
                    bool internal = false);
         int watch(std::uintptr_t addr, unsigned size, bool access);
@@ -72,7 +74,7 @@ namespace scdbg {
 
     private:
         void sync();
-        target &m_target;
+        target *m_target{nullptr};
         int m_next_id{1}, m_next_internal{-1};
         std::map<int, breakpoint> m_breakpoints;
         std::map<std::uintptr_t, bp_location> m_sites;

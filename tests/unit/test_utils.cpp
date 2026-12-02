@@ -119,7 +119,8 @@ int main() {
         check(opts.ok && opts.help, "cli: help");
 
         opts = parse({"scdbg"});
-        check(!opts.ok, "cli: missing program is an error");
+        check(opts.ok && opts.program.empty() && opts.attach_pid <= 0,
+              "cli: bare launch without program is allowed");
 
         opts = parse({"scdbg", "--nope", "prog"});
         check(!opts.ok, "cli: unknown option is an error");
@@ -139,6 +140,11 @@ int main() {
         check(reg.resolve_name("conti") == "continue", "command: unique prefix conti");
         check(reg.find("cont") == nullptr, "command: ambiguous prefix cont");
         check(reg.find("s") != nullptr && reg.find("s")->name == "step", "command: exact alias s");
+        check(reg.resolve_name("r") == "run", "command: alias r");
+        check(reg.resolve_name("file") == "file", "command: file");
+        check(reg.allowed_when_exited("file"), "command: file allowed when idle/exited");
+        check(reg.allowed_when_exited("run"), "command: run allowed when idle/exited");
+        check(reg.allowed_when_exited("break"), "command: break allowed before run");
         check(reg.allowed_when_exited("show"), "command: show allowed when exited");
         check(reg.allowed_when_exited("source"), "command: source allowed when exited");
         check(!reg.allowed_when_exited("context"), "command: context requires running target");

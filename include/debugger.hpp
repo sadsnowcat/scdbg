@@ -12,6 +12,7 @@
 
 #include <csignal>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <sys/types.h>
@@ -22,11 +23,16 @@
 namespace scdbg {
     class debugger {
     public:
-        debugger(std::string prog_name, std::unique_ptr<target> t, bool attached = false);
+        debugger(std::string prog_name = "", std::unique_ptr<target> t = nullptr,
+                 bool attached = false, std::vector<std::string> program_args = {});
         ~debugger();
+
+        void set_pid_hook(std::function<void(pid_t, bool)> hook) { m_pid_hook = std::move(hook); }
 
         // 启动被调试进程（等待 exec stop 或 attach 的初始 stop）。
         void start();
+        bool load_file(const std::string &path);
+        bool run_program(const std::vector<std::string> &args = {});
         void run_interactive();
         bool run_batch_stdin();
 
@@ -45,6 +51,7 @@ namespace scdbg {
         void pass_signal(int signo);
 
         bool set_breakpoint_at_address(std::uintptr_t addr, bool silent = false);
+        bool set_breakpoint_at_rva(std::uint64_t offset);
         bool set_breakpoint_at_function(const std::string &name);
         bool set_breakpoint_at_source_line(const std::string &file, unsigned line);
 
@@ -82,6 +89,7 @@ namespace scdbg {
 
         void single_step_instruction();
         void single_step_instruction_with_breakpoint_check();
+        void step_over_instruction();
         void step_out();
         void step_in();
         void step_over();
@@ -118,7 +126,8 @@ namespace scdbg {
         pid_t get_pid() const { return m_pid; }
         bool dwarf_ok() const;
         bool dwarf_ok_at(std::uint64_t runtime_pc) const;
-        bool is_exited() const { return m_exited || m_detached; }
+        bool is_exited() const { return !m_target || m_exited || m_detached; }
+        bool has_file() const { return !m_prog_name.empty() && m_elf.valid(); }
         bool is_attached() const { return m_attached; }
         int exit_code() const { return m_exit_code; }
         bool should_quit() const { return m_quit; }
@@ -142,8 +151,10 @@ namespace scdbg {
         struct log_sink;
 
         std::string m_prog_name;
+        std::vector<std::string> m_program_args;
+        std::function<void(pid_t, bool)> m_pid_hook;
         std::unique_ptr<target> m_target;
-        pid_t m_pid;
+        pid_t m_pid{-1};
 
         breakpoint_manager m_breakpoints;
         int m_loader_breakpoint{0};

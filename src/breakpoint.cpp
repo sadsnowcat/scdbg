@@ -101,7 +101,34 @@ namespace scdbg {
         return it->second;
     }
 
+    void breakpoint_manager::set_target(target *t) {
+        m_sites.clear();
+        m_target = t;
+        if (m_target && m_target->alive())
+            sync();
+    }
+
+    void breakpoint_manager::detach_locations_for_restart() {
+        m_sites.clear();
+        for (auto it = m_breakpoints.begin(); it != m_breakpoints.end();) {
+            auto &bp = it->second;
+            if (bp.internal || bp.type != breakpoint::kind::software) {
+                it = m_breakpoints.erase(it);
+                continue;
+            }
+            if (!bp.name.empty()) {
+                bp.locations.clear();
+            }
+            ++it;
+        }
+        m_target = nullptr;
+    }
+
     void breakpoint_manager::sync() {
+        if (!m_target || !m_target->alive()) {
+            m_sites.clear();
+            return;
+        }
         std::set<std::uintptr_t> wanted;
         for (const auto &entry : m_breakpoints) {
             const auto &bp = entry.second;
@@ -110,14 +137,14 @@ namespace scdbg {
         }
         for (auto it = m_sites.begin(); it != m_sites.end();) {
             if (!wanted.count(it->first)) {
-                if (m_target.alive())
+                if (m_target->alive())
                     it->second.disable();
                 it = m_sites.erase(it);
             } else
                 ++it;
         }
         for (auto addr : wanted) {
-            auto result = m_sites.emplace(addr, bp_location{m_target, addr});
+            auto result = m_sites.emplace(addr, bp_location{*m_target, addr});
             result.first->second.enable();
         }
     }
@@ -136,8 +163,8 @@ namespace scdbg {
 
     void breakpoint_manager::erase(int id) {
         auto bp = get(id);
-        if (bp.watch_slot >= 0 && bp.enabled && m_target.alive() &&
-            !m_target.clear_watchpoint(bp.watch_slot))
+        if (bp.watch_slot >= 0 && bp.enabled && m_target && m_target->alive() &&
+            !m_target->clear_watchpoint(bp.watch_slot))
             throw std::runtime_error("failed to clear hardware watchpoint");
         get(id).enabled = false;
         try {
@@ -154,10 +181,12 @@ namespace scdbg {
         if (bp.enabled == enabled)
             return;
         if (bp.watch_slot >= 0) {
+            if (!m_target || !m_target->alive())
+                throw std::runtime_error("the program is not being run");
             const bool ok =
-                enabled ? m_target.set_watchpoint(bp.watch_slot, bp.locations[0], bp.watch_size,
-                                                  bp.type == breakpoint::kind::watch_access)
-                        : m_target.clear_watchpoint(bp.watch_slot);
+                enabled ? m_target->set_watchpoint(bp.watch_slot, bp.locations[0], bp.watch_size,
+                                                   bp.type == breakpoint::kind::watch_access)
+                        : m_target->clear_watchpoint(bp.watch_slot);
             if (!ok)
                 throw std::runtime_error("failed to update hardware watchpoint");
         }
@@ -301,7 +330,9 @@ namespace scdbg {
             ++slot;
         if (slot == 4)
             throw std::runtime_error("all four hardware watchpoint slots are in use");
-        if (!m_target.set_watchpoint(slot, addr, size, access))
+        if (!m_target || !m_target->alive())
+            throw std::runtime_error("the program is not being run");
+        if (!m_target->set_watchpoint(slot, addr, size, access))
             throw std::runtime_error("failed to install hardware watchpoint");
         breakpoint bp;
         bp.id = m_next_id++;
@@ -348,7 +379,11 @@ namespace scdbg {
     }
 
     void breakpoint_manager::discard_unmapped() {
-        const auto regions = m_target.regions();
+        if (!m_target || !m_target->alive()) {
+            m_sites.clear();
+            return;
+        }
+        const auto regions = m_target->regions();
         if (regions.empty())
             throw std::runtime_error("cannot read target memory mappings");
         const auto mapped = [&regions](std::uintptr_t addr) {
@@ -382,7 +417,7 @@ namespace scdbg {
         for (const auto &site : m_sites)
             if (site.second.is_enabled() && site.first >= addr && site.first - addr < sizeof(value))
                 bytes[site.first - addr] = 0xcc;
-        if (!m_target.write_word(addr, patched))
+        if (!m_target || !m_target->write_word(addr, patched))
             throw std::runtime_error("cannot write memory at " + addr_string(addr));
         const auto *original = reinterpret_cast<const std::uint8_t *>(&value);
         for (auto &site : m_sites)
